@@ -54,15 +54,87 @@ class ServerCallbacks : public NimBLEServerCallbacks {
   }
 };
 
+// --- MODIFIER KEY DEFINITIONS ---
+#define MOD_LCTRL  0x01
+#define MOD_LSHIFT 0x02
+#define MOD_LALT   0x04
+#define MOD_LGUI   0x08
+#define MOD_RCTRL  0x10
+#define MOD_RSHIFT 0x20
+#define MOD_RALT   0x40
+#define MOD_RGUI   0x80
+
+// --- ASCII TO HID KEYCODE MAPPING ---
+// Returns: keycode in lower byte, modifier (shift) in upper byte
+uint16_t asciiToKeycode(char c) {
+    // a-z
+    if (c >= 'a' && c <= 'z') {
+        return (c - 'a' + 0x04);
+    }
+    // A-Z (needs shift)
+    if (c >= 'A' && c <= 'Z') {
+        return ((c - 'A' + 0x04) | (MOD_LSHIFT << 8));
+    }
+    // 1-9
+    if (c >= '1' && c <= '9') {
+        return (c - '1' + 0x1E);
+    }
+    // 0
+    if (c == '0') return 0x27;
+
+    // Special characters
+    switch (c) {
+        case '\n': case '\r': return 0x28;  // Enter
+        case '\t': return 0x2B;              // Tab
+        case ' ':  return 0x2C;              // Space
+        case '-':  return 0x2D;
+        case '=':  return 0x2E;
+        case '[':  return 0x2F;
+        case ']':  return 0x30;
+        case '\\': return 0x31;
+        case ';':  return 0x33;
+        case '\'': return 0x34;
+        case '`':  return 0x35;
+        case ',':  return 0x36;
+        case '.':  return 0x37;
+        case '/':  return 0x38;
+
+        // Shifted symbols
+        case '!':  return 0x1E | (MOD_LSHIFT << 8);
+        case '@':  return 0x1F | (MOD_LSHIFT << 8);
+        case '#':  return 0x20 | (MOD_LSHIFT << 8);
+        case '$':  return 0x21 | (MOD_LSHIFT << 8);
+        case '%':  return 0x22 | (MOD_LSHIFT << 8);
+        case '^':  return 0x23 | (MOD_LSHIFT << 8);
+        case '&':  return 0x24 | (MOD_LSHIFT << 8);
+        case '*':  return 0x25 | (MOD_LSHIFT << 8);
+        case '(':  return 0x26 | (MOD_LSHIFT << 8);
+        case ')':  return 0x27 | (MOD_LSHIFT << 8);
+        case '_':  return 0x2D | (MOD_LSHIFT << 8);
+        case '+':  return 0x2E | (MOD_LSHIFT << 8);
+        case '{':  return 0x2F | (MOD_LSHIFT << 8);
+        case '}':  return 0x30 | (MOD_LSHIFT << 8);
+        case '|':  return 0x31 | (MOD_LSHIFT << 8);
+        case ':':  return 0x33 | (MOD_LSHIFT << 8);
+        case '"':  return 0x34 | (MOD_LSHIFT << 8);
+        case '~':  return 0x35 | (MOD_LSHIFT << 8);
+        case '<':  return 0x36 | (MOD_LSHIFT << 8);
+        case '>':  return 0x37 | (MOD_LSHIFT << 8);
+        case '?':  return 0x38 | (MOD_LSHIFT << 8);
+
+        default: return 0;  // Unknown character
+    }
+}
+
 // --- INPUT HELPERS ---
-void sendKey(uint8_t key) {
+void sendKey(uint8_t key, uint8_t modifiers = 0) {
     if (!isConnected || inputKeyboard == nullptr) {
         Serial.println("Err: Not connected or Keyboard not ready.");
         return;
     }
 
-    Serial.printf("Sending Key: %d\n", key);
-    uint8_t report[] = {0, 0, key, 0, 0, 0, 0, 0};
+    Serial.printf("Sending Key: %d, Modifiers: 0x%02X\n", key, modifiers);
+    uint8_t report[] = {modifiers, 0, key, 0, 0, 0, 0, 0};
     inputKeyboard->setValue(report, sizeof(report));
     inputKeyboard->notify();
 
@@ -71,6 +143,40 @@ void sendKey(uint8_t key) {
     uint8_t release[] = {0, 0, 0, 0, 0, 0, 0, 0};
     inputKeyboard->setValue(release, sizeof(release));
     inputKeyboard->notify();
+}
+
+void sendText(const char* text) {
+    if (!isConnected || inputKeyboard == nullptr) {
+        Serial.println("Err: Not connected or Keyboard not ready.");
+        return;
+    }
+
+    Serial.printf("Sending Text: %s\n", text);
+
+    for (int i = 0; text[i] != '\0'; i++) {
+        uint16_t keyData = asciiToKeycode(text[i]);
+        if (keyData == 0) {
+            Serial.printf("Warning: Unknown char '%c' (0x%02X)\n", text[i], text[i]);
+            continue;
+        }
+
+        uint8_t keycode = keyData & 0xFF;
+        uint8_t modifier = (keyData >> 8) & 0xFF;
+
+        // Send key press
+        uint8_t report[] = {modifier, 0, keycode, 0, 0, 0, 0, 0};
+        inputKeyboard->setValue(report, sizeof(report));
+        inputKeyboard->notify();
+
+        delay(20);
+
+        // Release
+        uint8_t release[] = {0, 0, 0, 0, 0, 0, 0, 0};
+        inputKeyboard->setValue(release, sizeof(release));
+        inputKeyboard->notify();
+
+        delay(10);
+    }
 }
 
 void moveMouse(int8_t x, int8_t y) {
@@ -158,9 +264,12 @@ void setup() {
 
     Serial.println("--- ESP32-C3 HID Starting ---");
     Serial.println("Commands:");
-    Serial.println("  m <x> <y>  : Move mouse (e.g., m 10 -10)");
-    Serial.println("  k <val>    : Press key (e.g., k 4 for 'a')");
-    Serial.println("  b <btn>    : Click button (1=Left, 2=Right)");
+    Serial.println("  m <x> <y>     : Move mouse (e.g., m 10 -10)");
+    Serial.println("  k <key> [mod] : Press key with optional modifier");
+    Serial.println("                  (e.g., k 4 for 'a', k 4 2 for Shift+a)");
+    Serial.println("  t <text>      : Type text string (e.g., t Hello World!)");
+    Serial.println("  b <btn>       : Click button (1=Left, 2=Right)");
+    Serial.println("Modifiers: 1=Ctrl, 2=Shift, 4=Alt, 8=GUI (combinable)");
 
     // Start BLE in a task
     xTaskCreate(bleSetupTask, "BLE_Setup", 32768, NULL, 1, NULL);
@@ -212,11 +321,21 @@ void loop() {
             }
         }
         else if (cmd == 'k') {
-            // format: k 4
+            // format: k <key> [modifier]
+            int sp1 = line.indexOf(' ');
+            int sp2 = line.indexOf(' ', sp1 + 1);
+            if (sp1 > 0) {
+                String sKey = (sp2 > 0) ? line.substring(sp1 + 1, sp2) : line.substring(sp1 + 1);
+                uint8_t modifier = (sp2 > 0) ? (uint8_t)line.substring(sp2 + 1).toInt() : 0;
+                sendKey((uint8_t)sKey.toInt(), modifier);
+            }
+        }
+        else if (cmd == 't') {
+            // format: t <text>
             int sp1 = line.indexOf(' ');
             if (sp1 > 0) {
-                String sKey = line.substring(sp1 + 1);
-                sendKey((uint8_t)sKey.toInt());
+                String text = line.substring(sp1 + 1);
+                sendText(text.c_str());
             }
         }
         else if (cmd == 'b') {
