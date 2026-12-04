@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ESP32 HID Controller
+GenericName=BLE Keyboard/Mouse Controller
+Comment=Control an iPad/phone from the T-QT Pro (or C3 SuperMini) BLE HID board over USB
+Exec=@PYTHON@ @DIR@/controller.py
+Path=@DIR@
+Icon=input-keyboard
+Terminal=false
+Categories=Utility;
+Keywords=ESP32;BLE;HID;keyboard;mouse;trackpad;iPad;T-QT;
+StartupNotify=true
