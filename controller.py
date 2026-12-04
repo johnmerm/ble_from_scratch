@@ -1,195 +1,300 @@
 #!/usr/bin/env python3
 """
 ESP32 BLE HID Controller
-A GUI application to send keyboard and mouse commands to ESP32 via serial.
+
+Drives the BLE HID board (T-QT Pro / C3 SuperMini firmware) over USB serial: one pad, shaped
+like the iPad's screen, is both the trackpad and the keyboard. Move the laptop mouse over it to
+move the iPad pointer, click / drag / scroll on it, and type while the mouse is over it.
+
+Absolute mode: a spot on the pad is a spot on the iPad screen. iPadOS only takes relative
+mouse moves (and accelerates them), so the controller keeps an estimate of where the pointer is
+and makes precise moves using the calibration from ipad_pointer.py ("Calibrate" with the iPad
+on USB; without it a built-in iPad Air 11" calibration is used). Home re-syncs it; so does any
+move to the very edge of the pad. Relative mode: an ordinary trackpad.
 """
 
-import tkinter as tk
-from tkinter import ttk, messagebox
-import serial
-import serial.tools.list_ports
+import queue
 import threading
 import time
+import tkinter as tk
+from tkinter import messagebox, ttk
 
-PAD_FLUSH_MS = 15        # trackpad: send accumulated movement this often
-ESPRESSIF_VID = 0x303A   # native USB of ESP32-S3/C3 boards (T-QT Pro, C3 SuperMini)
+import serial
+
+import ipad_pointer as ip
+from hidserial import list_ports
+
+TICK_S = 0.005           # worker loop period
+PAD_FLUSH_S = ip.CADENCE_S
+EDGE_PT = 4              # targets this close to an edge push past it (re-syncs the estimate)
+OVERSHOOT_PT = 40
 
 
-def probe_port(device, timeout=1.0):
-    """Ask a board on `device` to identify itself with the firmware's "i" command.
+class Mover(threading.Thread):
+    """Owns the serial port: sends queued commands in order and makes the pointer follow.
 
-    Returns the text after "ID " (e.g. "T-QT Keyboard Mouse connected=1"), or None if it
-    doesn't answer (other firmware, older firmware, busy port).
+    Absolute mode: `target` (u, v in screen points, mouse frame) is where the pointer should
+    be; after the pointer has been still for IDLE_GAP_S the worker plans and sends a precise move
+    there and updates `est`. Commands queued with sync=True (clicks, presses, keys) wait until the
+    pointer has arrived. Relative mode: `rel` accumulates points to move, sent every cadence.
     """
-    try:
-        with serial.Serial(device, 115200, timeout=0.1) as s:
-            s.reset_input_buffer()
-            s.write(b"i\n")
-            s.flush()
-            buf = b""
-            deadline = time.time() + timeout
-            while time.time() < deadline:
-                buf += s.read(256)
-                for line in buf.split(b"\n"):
-                    line = line.strip()
-                    if line.startswith(b"ID "):
-                        return line[3:].decode(errors="replace")
-    except (serial.SerialException, OSError):
-        return None
-    return None
+
+    def __init__(self, ser, model):
+        super().__init__(daemon=True)
+        self.ser = ser
+        self.model = model
+        self.absolute = True
+        self.est = None            # estimated pointer position; None = unknown (home first)
+        self.target = None
+        self.rel = [0.0, 0.0]
+        self.cmds = queue.Queue()
+        self.lock = threading.Lock()
+        self.last_report = 0.0
+        self.flip = False
+        self.paused = threading.Event()     # set while calibrating (it sends on its own)
+        self.stopped = threading.Event()
+        self.error = None
+
+    # -- called from the GUI thread --
+    def send(self, cmd, sync=False):
+        self.cmds.put((cmd, sync))
+
+    def home(self):
+        self.cmds.put(("<home>", False))
+
+    def stop(self):
+        self.stopped.set()
+
+    # -- worker --
+    def write(self, cmd):
+        with self.lock:
+            self.ser.write(f"{cmd}\n".encode())
+            self.ser.flush()
+            self.ser.reset_input_buffer()     # drop the board's echo so its buffer never fills
+        if cmd.startswith("m ") and cmd.split()[1:3] != ["0", "0"]:
+            self.last_report = time.time()
+
+    def burst(self, cx, cy, n):
+        for _ in range(n):
+            self.write(f"m {cx} {cy}")
+            time.sleep(ip.CADENCE_S)
+
+    def do_home(self):
+        self.burst(-ip.MAX_COUNTS, -ip.MAX_COUNTS, ip.HOME_REPORTS)
+        self.burst(1, 0, 1)       # releases the last homing report; moves nothing itself
+        self.est = self.model.origin
+
+    def run(self):
+        try:
+            while not self.stopped.is_set():
+                if self.paused.is_set():
+                    time.sleep(0.05)
+                    continue
+                self.step()
+                time.sleep(TICK_S)
+        except (serial.SerialException, OSError) as e:
+            self.error = e
+
+    def step(self):
+        # A synced command waits until the absolute move in progress has landed.
+        try:
+            cmd, sync = self.cmds.queue[0]
+        except IndexError:
+            cmd = None
+        if cmd is not None and not (sync and self.absolute and self.needs_move()):
+            self.cmds.get()
+            if cmd == "<home>":
+                self.do_home()
+            else:
+                self.write(cmd)
+            return
+        if self.absolute:
+            if self.est is None and self.target is not None:
+                self.do_home()
+            elif self.needs_move() and time.time() - self.last_report >= ip.IDLE_GAP_S:
+                self.move_to_target()
+        elif time.time() - self.last_report >= PAD_FLUSH_S:
+            self.flush_rel()
+
+    def needs_move(self):
+        if self.target is None:
+            return False
+        if self.est is None:
+            return True
+        return abs(self.target[0] - self.est[0]) >= 1 or abs(self.target[1] - self.est[1]) >= 1
+
+    def move_to_target(self):
+        m = self.model
+        tu, tv = self.target
+        eu, ev = self.est
+        # Pushing past an edge pins the pointer there: the estimate becomes exact on that axis.
+        aim_u = -OVERSHOOT_PT if tu <= EDGE_PT else m.width + OVERSHOOT_PT if tu >= m.width - EDGE_PT else tu
+        aim_v = -OVERSHOOT_PT if tv <= EDGE_PT else m.height + OVERSHOOT_PT if tv >= m.height - EDGE_PT else tv
+        n, cx, cy, (pu, pv) = ip.plan_move(m, aim_u - eu, aim_v - ev)
+        if n == 0:
+            self.est = (tu, tv)
+            return
+        self.burst(cx, cy, n)
+        self.burst(*ip.nudge(cx, cy, self.flip), 1)
+        self.flip = not self.flip
+        nu = min(max(eu + pu, 0.0), m.width)
+        nv = min(max(ev + pv, 0.0), m.height)
+        # Within a point of the target counts as arrived (the plan's own resolution).
+        if abs(nu - tu) < 1.5 and abs(nv - tv) < 1.5:
+            nu, nv = tu, tv
+        self.est = (nu, nv)
+
+    def flush_rel(self):
+        du, dv = self.rel
+        cx, cy = self.model.scale_counts(du, dv)
+        if cx == 0 and cy == 0:
+            return
+        length = (cx * cx + cy * cy) ** 0.5
+        t = self.model.travel(length)
+        self.rel[0] -= t * cx / length
+        self.rel[1] -= t * cy / length * self.model.y_ratio
+        self.write(f"m {cx} {cy}")
+
 
 class HIDController:
     def __init__(self, root):
         self.root = root
         self.root.title("ESP32 BLE HID Controller")
-        self.root.geometry("640x720")
-        self.root.resizable(True, True)
+        self.root.geometry("820x700")
+        self.root.minsize(520, 420)
 
         self.serial_port = None
-        self.mouse_speed = 10
-        self.port_map = {}   # combobox label -> device path
+        self.mover = None
+        self.port_map = {}             # combobox label -> device path
+        cal = ip.load_calibration()
+        self.base_model = ip.PointerModel(cal)
+        self.rotated = False
+        self.modifiers = {"Control": False, "Shift": False, "Alt": False, "Super": False}
 
         self.create_widgets()
         self.refresh_ports()
+        self.root.after(50, self.redraw)
+
+    @property
+    def model(self):
+        return self.base_model.rotated() if self.rotated else self.base_model
+
+    # ── Widgets ───────────────────────────────────────────────────────────────
 
     def create_widgets(self):
-        # Connection frame
-        conn_frame = ttk.LabelFrame(self.root, text="Connection", padding=5)
-        conn_frame.pack(fill=tk.X, padx=10, pady=5)
-
-        ttk.Label(conn_frame, text="Port:").pack(side=tk.LEFT)
-        self.port_combo = ttk.Combobox(conn_frame, width=48, state="readonly")
+        conn = ttk.LabelFrame(self.root, text="Connection", padding=5)
+        conn.pack(fill=tk.X, padx=10, pady=5)
+        ttk.Label(conn, text="Port:").pack(side=tk.LEFT)
+        self.port_combo = ttk.Combobox(conn, width=48, state="readonly")
         self.port_combo.pack(side=tk.LEFT, padx=5)
-
-        ttk.Button(conn_frame, text="Refresh", command=self.refresh_ports).pack(side=tk.LEFT)
-
-        self.connect_btn = ttk.Button(conn_frame, text="Connect", command=self.toggle_connection)
+        ttk.Button(conn, text="Refresh", command=self.refresh_ports).pack(side=tk.LEFT)
+        self.connect_btn = ttk.Button(conn, text="Connect", command=self.toggle_connection)
         self.connect_btn.pack(side=tk.LEFT, padx=5)
-
-        self.status_label = ttk.Label(conn_frame, text="Disconnected", foreground="red")
+        self.status_label = ttk.Label(conn, text="Disconnected", foreground="red")
         self.status_label.pack(side=tk.RIGHT, padx=5)
 
-        # Keyboard section
-        kb_frame = ttk.LabelFrame(self.root, text="Keyboard (click here and type)", padding=10)
-        kb_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
-
-        self.kb_text = tk.Text(kb_frame, height=6, font=("Courier", 11), wrap=tk.WORD)
-        self.kb_text.pack(fill=tk.BOTH, expand=True)
-        self.kb_text.insert("1.0", "Click here and press keys to send them to ESP32.\n\n"
-                                   "Supports: letters, numbers, symbols, Enter, Tab, "
-                                   "Backspace, arrows, F1-F12, etc.\n\n"
-                                   "Modifiers (Ctrl, Shift, Alt) are detected automatically.")
-        self.kb_text.bind("<KeyPress>", self.on_key_press)
-        self.kb_text.bind("<KeyRelease>", self.on_key_release)
-
-        # Track modifier state
-        self.modifiers = {"Control": False, "Shift": False, "Alt": False, "Super": False}
-
-        # Mouse section
-        mouse_frame = ttk.LabelFrame(self.root, text="Mouse Control", padding=10)
-        mouse_frame.pack(fill=tk.X, padx=10, pady=5)
-
-        # Speed control
-        speed_frame = ttk.Frame(mouse_frame)
-        speed_frame.pack(fill=tk.X, pady=5)
-        ttk.Label(speed_frame, text="Speed:").pack(side=tk.LEFT)
-        self.speed_scale = ttk.Scale(speed_frame, from_=1, to=50, orient=tk.HORIZONTAL,
-                                      command=self.update_speed)
-        self.speed_scale.set(10)
-        self.speed_scale.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
-        self.speed_label = ttk.Label(speed_frame, text="10")
+        bar = ttk.Frame(self.root, padding=(10, 0))
+        bar.pack(fill=tk.X)
+        self.mode = tk.StringVar(value="absolute")
+        ttk.Radiobutton(bar, text="Absolute", value="absolute", variable=self.mode,
+                        command=self.mode_changed).pack(side=tk.LEFT)
+        ttk.Radiobutton(bar, text="Relative", value="relative", variable=self.mode,
+                        command=self.mode_changed).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Label(bar, text="Speed:").pack(side=tk.LEFT)
+        self.speed = tk.DoubleVar(value=1.0)
+        self.speed_scale = ttk.Scale(bar, from_=0.3, to=3.0, variable=self.speed, length=110,
+                                     command=lambda v: self.speed_label.config(text=f"{float(v):.1f}x"))
+        self.speed_scale.pack(side=tk.LEFT)
+        self.speed_label = ttk.Label(bar, text="1.0x", width=5)
         self.speed_label.pack(side=tk.LEFT)
+        ttk.Button(bar, text="Calibrate (iPad on USB)", command=self.calibrate).pack(side=tk.RIGHT)
+        ttk.Button(bar, text="Rotate", command=self.rotate).pack(side=tk.RIGHT, padx=5)
+        ttk.Button(bar, text="Home", command=self.home).pack(side=tk.RIGHT)
 
-        # Trackpad: laptop mouse movement over this area moves the iPad/phone pointer
-        pad_hint = ("Trackpad: move here to move the pointer · left button = click/drag · "
-                    "right = right-click · middle = middle-click · wheel = scroll")
-        ttk.Label(mouse_frame, text=pad_hint, foreground="gray").pack(anchor=tk.W)
-        self.pad = tk.Canvas(mouse_frame, height=220, bg="#1e2035", highlightthickness=1,
-                             highlightbackground="#445", cursor="crosshair")
-        self.pad.pack(fill=tk.BOTH, expand=True, pady=5)
-        self.pad_text = self.pad.create_text(10, 10, anchor=tk.NW, fill="#778",
-                                             text="move the mouse here")
-        self.pad_last = None          # last (x, y) inside the pad, None after leaving
-        self.pad_pending = [0.0, 0.0]  # movement not sent yet (fractions carried over)
-        self.pad.bind("<Enter>", self.pad_enter)
-        self.pad.bind("<Leave>", self.pad_leave)
-        self.pad.bind("<Motion>", self.pad_motion)
-        self.pad.bind("<ButtonPress-1>", lambda e: self.pad_press(e, 1))
-        self.pad.bind("<ButtonRelease-1>", self.pad_release)
-        self.pad.bind("<ButtonPress-3>", lambda e: self.pad_click(2))
-        self.pad.bind("<ButtonPress-2>", lambda e: self.pad_click(4))
-        self.pad.bind("<Button-4>", lambda e: self.pad_scroll(1))     # X11 wheel up
-        self.pad.bind("<Button-5>", lambda e: self.pad_scroll(-1))    # X11 wheel down
-        self.pad.bind("<MouseWheel>", lambda e: self.pad_scroll(1 if e.delta > 0 else -1))  # Windows/macOS
-        self.root.after(PAD_FLUSH_MS, self.pad_flush)
+        self.info = ttk.Label(self.root, foreground="gray", padding=(10, 2))
+        self.info.pack(fill=tk.X)
+        self.show_info()
 
-        # Direction buttons
-        dir_frame = ttk.Frame(mouse_frame)
-        dir_frame.pack(pady=5)
+        # The pad keeps the iPad's aspect ratio inside this area.
+        self.pad_area = tk.Frame(self.root, bg="#14151f")
+        self.pad_area.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        self.pad = tk.Canvas(self.pad_area, bg="#1e2035", highlightthickness=2,
+                             highlightbackground="#445", highlightcolor="#7a8cff",
+                             cursor="crosshair", takefocus=1)
+        self.pad_area.bind("<Configure>", lambda e: self.layout_pad())
 
-        ttk.Button(dir_frame, text="Up", width=8,
-                   command=lambda: self.move_mouse(0, -1)).grid(row=0, column=1, pady=2)
-        ttk.Button(dir_frame, text="Left", width=8,
-                   command=lambda: self.move_mouse(-1, 0)).grid(row=1, column=0, padx=2)
-        ttk.Button(dir_frame, text="Right", width=8,
-                   command=lambda: self.move_mouse(1, 0)).grid(row=1, column=2, padx=2)
-        ttk.Button(dir_frame, text="Down", width=8,
-                   command=lambda: self.move_mouse(0, 1)).grid(row=2, column=1, pady=2)
+        p = self.pad
+        p.bind("<Enter>", self.pad_enter)
+        p.bind("<Leave>", self.pad_leave)
+        p.bind("<Motion>", self.pad_motion)
+        p.bind("<ButtonPress-1>", lambda e: self.pad_press(e, 1))
+        p.bind("<ButtonRelease-1>", self.pad_release)
+        p.bind("<ButtonPress-3>", lambda e: self.pad_click(e, 2))
+        p.bind("<ButtonPress-2>", lambda e: self.pad_click(e, 4))
+        p.bind("<Button-4>", lambda e: self.pad_scroll(1))      # X11 wheel up
+        p.bind("<Button-5>", lambda e: self.pad_scroll(-1))     # X11 wheel down
+        p.bind("<MouseWheel>", lambda e: self.pad_scroll(1 if e.delta > 0 else -1))
+        p.bind("<KeyPress>", self.on_key_press)
+        p.bind("<KeyRelease>", self.on_key_release)
+        self.pad_last = None
 
-        # Mouse buttons
-        btn_frame = ttk.Frame(mouse_frame)
-        btn_frame.pack(pady=10)
+    def show_info(self):
+        m = self.model
+        cal = m.calibration
+        src = (f"calibrated {cal.get('date', '')} on {cal.get('product', '?')}" if m.calibrated
+               else "not calibrated: using iPad Air 11\" defaults")
+        self.info.config(text=f"iPad screen {m.width:.0f} x {m.height:.0f} pt ({src})  ·  "
+                              "mouse over the pad: move / click / drag / scroll, and type")
 
-        ttk.Button(btn_frame, text="Left Click", width=12,
-                   command=lambda: self.mouse_click(1)).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="Middle Click", width=12,
-                   command=lambda: self.mouse_click(4)).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="Right Click", width=12,
-                   command=lambda: self.mouse_click(2)).pack(side=tk.LEFT, padx=5)
+    def layout_pad(self):
+        aw, ah = self.pad_area.winfo_width(), self.pad_area.winfo_height()
+        m = self.model
+        scale = min(aw / m.width, ah / m.height)
+        w, h = max(int(m.width * scale) - 4, 10), max(int(m.height * scale) - 4, 10)
+        self.pad.place(relx=0.5, rely=0.5, anchor=tk.CENTER, width=w, height=h)
 
-        # Arrow key bindings for mouse (when mouse frame focused)
-        self.root.bind("<Up>", lambda e: self.move_mouse(0, -1))
-        self.root.bind("<Down>", lambda e: self.move_mouse(0, 1))
-        self.root.bind("<Left>", lambda e: self.move_mouse(-1, 0))
-        self.root.bind("<Right>", lambda e: self.move_mouse(1, 0))
+    def redraw(self):
+        """Pad overlay: hints, the estimated iPad pointer (absolute mode)."""
+        p = self.pad
+        p.delete("all")
+        w, h = p.winfo_width(), p.winfo_height()
+        focus = self.root.focus_get() is p
+        p.create_text(10, 10, anchor=tk.NW, fill="#778", text=(
+            "typing goes to the iPad" if focus else "move the mouse here (also to type)"))
+        mv = self.mover
+        if mv and mv.error:
+            self.disconnect()
+            messagebox.showerror("Serial error", str(mv.error))
+        elif mv and self.mode.get() == "absolute" and mv.est is not None and w > 1:
+            m = self.model
+            x, y = mv.est[0] / m.width * w, mv.est[1] / m.height * h
+            p.create_oval(x - 5, y - 5, x + 5, y + 5, outline="#ff6b6b", width=2)
+        self.root.after(50, self.redraw)
+
+    # ── Ports / connection ────────────────────────────────────────────────────
 
     def refresh_ports(self):
-        """List serial ports with descriptions and preselect the HID board.
-
-        Only Espressif ports (USB VID 0x303A) are probed with the "i" command, so other serial
-        devices never receive anything. Preference: a port that answers "ID ...", then the first
-        Espressif port, then the first port.
-        """
+        """Lists serial ports and preselects the HID board (only Espressif ports are probed)."""
         self.port_map = {}
         labels = []
         answered = espressif = None
         open_device = self.serial_port.port if self.serial_port and self.serial_port.is_open else None
-        for p in sorted(serial.tools.list_ports.comports(), key=lambda p: p.device):
-            if p.vid is None and p.device.startswith("/dev/ttyS"):
-                continue   # built-in legacy UARTs, almost always nothing attached
-            is_espressif = p.vid == ESPRESSIF_VID
-            ident = None
-            if is_espressif and p.device != open_device:
-                ident = probe_port(p.device)
+        for device, desc, is_espressif, ident in list_ports(skip=open_device):
             if ident:
                 desc = f"HID: {ident}"
-            elif p.device == open_device:
+            elif device == open_device:
                 desc = "connected"
             elif is_espressif:
                 desc = "Espressif ESP32 (no HID reply)"
-            else:
-                desc = p.description if p.description and p.description != "n/a" else "serial port"
-            label = f"{p.device} - {desc}"
-            self.port_map[label] = p.device
+            label = f"{device} - {desc}"
+            self.port_map[label] = device
             labels.append(label)
             if ident and answered is None:
                 answered = label
-            if (is_espressif or p.device == open_device) and espressif is None:
+            if (is_espressif or device == open_device) and espressif is None:
                 espressif = label
-
         self.port_combo["values"] = labels
-        pick = answered or espressif or (labels[0] if labels else "")
-        self.port_combo.set(pick)
+        self.port_combo.set(answered or espressif or (labels[0] if labels else ""))
 
     def toggle_connection(self):
         if self.serial_port and self.serial_port.is_open:
@@ -203,119 +308,170 @@ class HIDController:
         if not port:
             messagebox.showerror("Error", "No port selected")
             return
-
         try:
             self.serial_port = serial.Serial(port, 115200, timeout=0.1)
-            self.status_label.config(text="Connected", foreground="green")
-            self.connect_btn.config(text="Disconnect")
-        except Exception as e:
+        except (serial.SerialException, OSError) as e:
             messagebox.showerror("Connection Error", str(e))
+            return
+        self.mover = Mover(self.serial_port, self.model)
+        self.mover.absolute = self.mode.get() == "absolute"
+        self.mover.start()
+        self.status_label.config(text="Connected", foreground="green")
+        self.connect_btn.config(text="Disconnect")
 
     def disconnect(self):
+        if self.mover:
+            self.mover.stop()
+            self.mover.join(timeout=1)
+            self.mover = None
         if self.serial_port:
-            self.serial_port.close()
+            try:
+                self.serial_port.close()
+            except (serial.SerialException, OSError):
+                pass
             self.serial_port = None
         self.status_label.config(text="Disconnected", foreground="red")
         self.connect_btn.config(text="Connect")
 
-    def send_command(self, cmd):
-        if self.serial_port and self.serial_port.is_open:
+    def send(self, cmd, sync=False):
+        if self.mover:
+            self.mover.send(cmd, sync)
+
+    # ── Toolbar ───────────────────────────────────────────────────────────────
+
+    def mode_changed(self):
+        if self.mover:
+            self.mover.absolute = self.mode.get() == "absolute"
+            self.mover.rel = [0.0, 0.0]
+            self.mover.target = None
+            self.mover.est = None        # relative moves lose track: home on the next move
+
+    def home(self):
+        if self.mover:
+            self.mover.target = None
+            self.mover.home()
+
+    def rotate(self):
+        """For when the iPad is turned (portrait <-> landscape): the pad swaps width and height."""
+        self.rotated = not self.rotated
+        if self.mover:
+            self.mover.model = self.model
+            self.mover.target = None
+            self.mover.est = None
+        self.layout_pad()
+        self.show_info()
+
+    def calibrate(self):
+        if not self.mover:
+            messagebox.showinfo("Calibrate", "Connect to the board first.")
+            return
+        if not messagebox.askokcancel(
+                "Calibrate",
+                "Plug the iPad into this laptop by USB, unlock it and keep it on a screen with "
+                "nothing to tap in the top-left corner (e.g. an empty Notes page).\n\n"
+                "The pointer will move by itself for 1-2 minutes. Don't use the mouse meanwhile."):
+            return
+        mv = self.mover
+        mv.paused.set()
+        time.sleep(0.1)
+
+        def log(text):
+            self.root.after(0, lambda: self.info.config(text=text.strip()))
+
+        def work():
             try:
-                self.serial_port.write(f"{cmd}\n".encode())
-                self.serial_port.flush()
-            except Exception as e:
-                print(f"Send error: {e}")
-                self.disconnect()
+                cal = ip.calibrate(mv.write, log=log)
+                ip.save_calibration(cal)
+                result = None
+            except (ip.CalibrationError, serial.SerialException, OSError) as e:
+                result = e
+            self.root.after(0, lambda: self.calibration_done(result))
 
-    def update_speed(self, val):
-        self.mouse_speed = int(float(val))
-        if hasattr(self, "speed_label"):   # the scale fires once before the label exists
-            self.speed_label.config(text=str(self.mouse_speed))
+        threading.Thread(target=work, daemon=True).start()
 
-    def move_mouse(self, dx, dy):
-        x = dx * self.mouse_speed
-        y = dy * self.mouse_speed
-        self.send_command(f"m {x} {y}")
+    def calibration_done(self, error):
+        if self.mover:
+            if error is None:
+                self.base_model = ip.PointerModel(ip.load_calibration())
+                self.mover.model = self.model
+            self.mover.est = None
+            self.mover.target = None
+            self.mover.paused.clear()
+        self.layout_pad()
+        self.show_info()
+        if error is not None:
+            messagebox.showerror("Calibration failed", str(error))
 
-    def mouse_click(self, button):
-        self.send_command(f"b {button}")
+    # ── Pad: pointer ──────────────────────────────────────────────────────────
 
-    # ── Trackpad ──────────────────────────────────────────────────────────────
-    # Motion events are accumulated and sent every PAD_FLUSH_MS as one "m dx dy" so a fast
-    # mouse doesn't flood the BLE link (each report waits for a connection interval).
+    def to_screen(self, event):
+        w, h = max(self.pad.winfo_width(), 1), max(self.pad.winfo_height(), 1)
+        m = self.model
+        u = min(max(event.x / w * m.width, 0.0), m.width)
+        v = min(max(event.y / h * m.height, 0.0), m.height)
+        return u, v
 
     def pad_enter(self, event):
+        self.pad.focus_set()          # typing goes to the iPad while the mouse is on the pad
         self.pad_last = (event.x, event.y)
+        if self.mover and self.mode.get() == "absolute":
+            self.mover.target = self.to_screen(event)
 
     def pad_leave(self, event):
-        self.pad_last = None   # re-entering doesn't jump, like lifting a finger off a trackpad
+        self.pad_last = None          # relative: re-entering doesn't jump
 
     def pad_motion(self, event):
-        if self.pad_last is not None:
-            gain = self.mouse_speed / 10.0
-            self.pad_pending[0] += (event.x - self.pad_last[0]) * gain
-            self.pad_pending[1] += (event.y - self.pad_last[1]) * gain
+        mv = self.mover
+        if not mv:
+            return
+        if self.mode.get() == "absolute":
+            mv.target = self.to_screen(event)
+        elif self.pad_last is not None:
+            # Crossing the pad at 1.0x crosses the screen.
+            k = self.model.width / max(self.pad.winfo_width(), 1) * self.speed.get()
+            mv.rel[0] += (event.x - self.pad_last[0]) * k
+            mv.rel[1] += (event.y - self.pad_last[1]) * k
         self.pad_last = (event.x, event.y)
 
-    def pad_flush(self):
-        dx, dy = int(self.pad_pending[0]), int(self.pad_pending[1])
-        if dx or dy:
-            self.pad_pending[0] -= dx
-            self.pad_pending[1] -= dy
-            while dx or dy:   # HID reports carry -127..127 per axis
-                sx, sy = max(-127, min(127, dx)), max(-127, min(127, dy))
-                self.send_command(f"m {sx} {sy}")
-                dx, dy = dx - sx, dy - sy
-        self.root.after(PAD_FLUSH_MS, self.pad_flush)
-
-    def _pad_flush_now(self):
-        """Sends pending movement immediately (before a press/click lands)."""
-        dx, dy = int(self.pad_pending[0]), int(self.pad_pending[1])
-        if dx or dy:
-            self.send_command(f"m {max(-127, min(127, dx))} {max(-127, min(127, dy))}")
-        self.pad_pending = [0.0, 0.0]
-
     def pad_press(self, event, button):
-        self._pad_flush_now()   # land where the mouse is before pressing
-        self.send_command(f"p {button}")
+        self.pad.focus_set()
+        if self.mover and self.mode.get() == "absolute":
+            self.mover.target = self.to_screen(event)
+        self.send(f"p {button}", sync=True)   # lands where the mouse is before pressing
         self.pad.configure(bg="#2a2d4a")
 
     def pad_release(self, event):
-        self._pad_flush_now()
-        self.send_command("r")
+        if self.mover and self.mode.get() == "absolute":
+            self.mover.target = self.to_screen(event)
+        self.send("r", sync=True)
         self.pad.configure(bg="#1e2035")
 
-    def pad_click(self, button):
-        self._pad_flush_now()
-        self.send_command(f"b {button}")
+    def pad_click(self, event, button):
+        if self.mover and self.mode.get() == "absolute":
+            self.mover.target = self.to_screen(event)
+        self.send(f"b {button}", sync=True)
 
     def pad_scroll(self, direction):
-        self.send_command(f"m 0 0 {direction}")
+        self.send(f"m 0 0 {direction}", sync=True)
+
+    # ── Pad: keyboard ─────────────────────────────────────────────────────────
 
     def on_key_press(self, event):
-        # Track modifier state
         if event.keysym in ("Control_L", "Control_R"):
             self.modifiers["Control"] = True
-            return "break"
         elif event.keysym in ("Shift_L", "Shift_R"):
             self.modifiers["Shift"] = True
-            return "break"
         elif event.keysym in ("Alt_L", "Alt_R"):
             self.modifiers["Alt"] = True
-            return "break"
         elif event.keysym in ("Super_L", "Super_R", "Win_L", "Win_R"):
             self.modifiers["Super"] = True
-            return "break"
-
-        # Build the command
-        cmd = self.build_key_command(event)
-        if cmd:
-            self.send_command(cmd)
-
-        return "break"  # Prevent default text insertion
+        else:
+            cmd = self.build_key_command(event)
+            if cmd:
+                self.send(cmd, sync=True)
+        return "break"
 
     def on_key_release(self, event):
-        # Track modifier release
         if event.keysym in ("Control_L", "Control_R"):
             self.modifiers["Control"] = False
         elif event.keysym in ("Shift_L", "Shift_R"):
@@ -324,36 +480,21 @@ class HIDController:
             self.modifiers["Alt"] = False
         elif event.keysym in ("Super_L", "Super_R", "Win_L", "Win_R"):
             self.modifiers["Super"] = False
+        return "break"
 
     def build_key_command(self, event):
-        # Map special keys
         special_keys = {
-            "Return": "<return>",
-            "Tab": "<tab>",
-            "BackSpace": "<backspace>",
-            "Escape": "<esc>",
-            "space": "<space>",
-            "Home": "<home>",
-            "End": "<end>",
-            "Prior": "<pageup>",
-            "Next": "<pagedown>",
-            "Insert": "<insert>",
-            "Delete": "<delete>",
-            "Up": "<up>",
-            "Down": "<down>",
-            "Left": "<left>",
-            "Right": "<right>",
+            "Return": "<return>", "KP_Enter": "<return>", "Tab": "<tab>",
+            "BackSpace": "<backspace>", "Escape": "<esc>", "space": "<space>",
+            "Home": "<home>", "End": "<end>", "Prior": "<pageup>", "Next": "<pagedown>",
+            "Insert": "<insert>", "Delete": "<delete>",
+            "Up": "<up>", "Down": "<down>", "Left": "<left>", "Right": "<right>",
             "F1": "<f1>", "F2": "<f2>", "F3": "<f3>", "F4": "<f4>",
             "F5": "<f5>", "F6": "<f6>", "F7": "<f7>", "F8": "<f8>",
             "F9": "<f9>", "F10": "<f10>", "F11": "<f11>", "F12": "<f12>",
-            "Caps_Lock": "<capslock>",
-            "Print": "<printscreen>",
-            "Scroll_Lock": "<scrolllock>",
-            "Pause": "<pause>",
-            "Num_Lock": "<numlock>",
+            "Caps_Lock": "<capslock>", "Print": "<printscreen>", "Scroll_Lock": "<scrolllock>",
+            "Pause": "<pause>", "Num_Lock": "<numlock>",
         }
-
-        # Get the key
         if event.keysym in special_keys:
             key = special_keys[event.keysym]
         elif event.char and len(event.char) == 1 and event.char.isprintable():
@@ -363,7 +504,6 @@ class HIDController:
         else:
             return None
 
-        # Build modifier prefix
         mods = []
         if self.modifiers["Control"]:
             mods.append("Ctrl")
@@ -371,21 +511,16 @@ class HIDController:
             mods.append("Alt")
         if self.modifiers["Super"]:
             mods.append("Gui")
-        # Don't add Shift for printable chars (handled by case)
+        # Shift is already in the character for printable keys.
         if self.modifiers["Shift"] and (key.startswith("<") or not key[-1].isalpha()):
             mods.append("Shift")
-
-        if mods:
-            return f"c {'+'.join(mods)}+{key}"
-        else:
-            return f"c {key}"
+        return f"c {'+'.join(mods)}+{key}" if mods else f"c {key}"
 
 
 def main():
     root = tk.Tk()
     app = HIDController(root)
 
-    # Handle window close
     def on_closing():
         app.disconnect()
         root.destroy()
