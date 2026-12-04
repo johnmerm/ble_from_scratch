@@ -81,6 +81,9 @@ void BleHid::begin(const char* deviceName) {
     pAdvertising->setAppearance(0x03C0);
     pAdvertising->addServiceUUID(_hid->getHidService()->getUUID());
     pAdvertising->enableScanResponse(true);
+    // NimBLE 2.x doesn't advertise the device name unless asked; without it hosts show a cached
+    // or blank name. With scan response enabled the name goes there (max 29 chars).
+    pAdvertising->setName(deviceName);
     pAdvertising->start();
 }
 
