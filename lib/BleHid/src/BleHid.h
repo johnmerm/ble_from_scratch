@@ -69,6 +69,9 @@ public:
     // Connection status
     bool isConnected() const;
 
+    // Name passed to begin() (what hosts see when pairing)
+    const char* name() const { return _name.c_str(); }
+
     // Set callbacks for connection events
     void onConnect(BleHidConnectCallback callback);
     void onDisconnect(BleHidDisconnectCallback callback);
@@ -86,8 +89,8 @@ public:
     // Mouse functions
     void moveMouse(int8_t x, int8_t y, int8_t wheel = 0);
     void clickButton(uint8_t button);
-    void pressButton(uint8_t button);
-    void releaseButton();
+    void pressButton(uint8_t button);   // hold (for drags) until releaseButton()
+    void releaseButton();               // releases all held buttons
 
     // Utility
     static uint16_t asciiToKeycode(char c);
@@ -99,6 +102,8 @@ private:
     NimBLECharacteristic* _inputMouse;
 
     volatile bool _connected;
+    uint8_t _buttons = 0;   // mouse buttons currently held (pressButton/releaseButton)
+    std::string _name;
 
     BleHidConnectCallback _connectCallback;
     BleHidDisconnectCallback _disconnectCallback;

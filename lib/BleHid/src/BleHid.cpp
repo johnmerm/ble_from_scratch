@@ -28,6 +28,7 @@ class BleHidServerCallbacks : public NimBLEServerCallbacks {
     void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
         if (_activeInstance) {
             _activeInstance->_connected = true;
+            _activeInstance->_buttons = 0;   // no buttons held from a previous connection
             pServer->updateConnParams(connInfo.getConnHandle(), 6, 32, 0, 200);
             if (_activeInstance->_connectCallback) {
                 _activeInstance->_connectCallback();
@@ -58,6 +59,7 @@ BleHid::BleHid()
 
 void BleHid::begin(const char* deviceName) {
     _activeInstance = this;
+    _name = deviceName;
 
     NimBLEDevice::init(deviceName);
     NimBLEDevice::setSecurityAuth(true, false, false);
@@ -146,7 +148,8 @@ void BleHid::sendText(const char* text) {
 void BleHid::moveMouse(int8_t x, int8_t y, int8_t wheel) {
     if (!_connected || !_inputMouse) return;
 
-    uint8_t report[] = {0, static_cast<uint8_t>(x), static_cast<uint8_t>(y), static_cast<uint8_t>(wheel)};
+    // Keep held buttons in the report so moves while a button is down are drags.
+    uint8_t report[] = {_buttons, static_cast<uint8_t>(x), static_cast<uint8_t>(y), static_cast<uint8_t>(wheel)};
     _inputMouse->setValue(report, sizeof(report));
     _inputMouse->notify();
 }
@@ -154,19 +157,22 @@ void BleHid::moveMouse(int8_t x, int8_t y, int8_t wheel) {
 void BleHid::clickButton(uint8_t button) {
     if (!_connected || !_inputMouse) return;
 
-    uint8_t report[] = {button, 0, 0, 0};
+    uint8_t report[] = {static_cast<uint8_t>(_buttons | button), 0, 0, 0};
     _inputMouse->setValue(report, sizeof(report));
     _inputMouse->notify();
 
     delay(15);
 
-    releaseButton();
+    uint8_t after[] = {_buttons, 0, 0, 0};   // back to whatever was held before the click
+    _inputMouse->setValue(after, sizeof(after));
+    _inputMouse->notify();
 }
 
 void BleHid::pressButton(uint8_t button) {
     if (!_connected || !_inputMouse) return;
 
-    uint8_t report[] = {button, 0, 0, 0};
+    _buttons |= button;
+    uint8_t report[] = {_buttons, 0, 0, 0};
     _inputMouse->setValue(report, sizeof(report));
     _inputMouse->notify();
 }
@@ -174,6 +180,7 @@ void BleHid::pressButton(uint8_t button) {
 void BleHid::releaseButton() {
     if (!_inputMouse) return;
 
+    _buttons = 0;
     uint8_t release[] = {0, 0, 0, 0};
     _inputMouse->setValue(release, sizeof(release));
     _inputMouse->notify();

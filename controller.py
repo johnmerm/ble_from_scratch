@@ -9,16 +9,45 @@ from tkinter import ttk, messagebox
 import serial
 import serial.tools.list_ports
 import threading
+import time
+
+PAD_FLUSH_MS = 15        # trackpad: send accumulated movement this often
+ESPRESSIF_VID = 0x303A   # native USB of ESP32-S3/C3 boards (T-QT Pro, C3 SuperMini)
+
+
+def probe_port(device, timeout=1.0):
+    """Ask a board on `device` to identify itself with the firmware's "i" command.
+
+    Returns the text after "ID " (e.g. "T-QT Keyboard Mouse connected=1"), or None if it
+    doesn't answer (other firmware, older firmware, busy port).
+    """
+    try:
+        with serial.Serial(device, 115200, timeout=0.1) as s:
+            s.reset_input_buffer()
+            s.write(b"i\n")
+            s.flush()
+            buf = b""
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                buf += s.read(256)
+                for line in buf.split(b"\n"):
+                    line = line.strip()
+                    if line.startswith(b"ID "):
+                        return line[3:].decode(errors="replace")
+    except (serial.SerialException, OSError):
+        return None
+    return None
 
 class HIDController:
     def __init__(self, root):
         self.root = root
         self.root.title("ESP32 BLE HID Controller")
-        self.root.geometry("500x400")
+        self.root.geometry("640x720")
         self.root.resizable(True, True)
 
         self.serial_port = None
         self.mouse_speed = 10
+        self.port_map = {}   # combobox label -> device path
 
         self.create_widgets()
         self.refresh_ports()
@@ -29,7 +58,7 @@ class HIDController:
         conn_frame.pack(fill=tk.X, padx=10, pady=5)
 
         ttk.Label(conn_frame, text="Port:").pack(side=tk.LEFT)
-        self.port_combo = ttk.Combobox(conn_frame, width=20, state="readonly")
+        self.port_combo = ttk.Combobox(conn_frame, width=48, state="readonly")
         self.port_combo.pack(side=tk.LEFT, padx=5)
 
         ttk.Button(conn_frame, text="Refresh", command=self.refresh_ports).pack(side=tk.LEFT)
@@ -71,6 +100,29 @@ class HIDController:
         self.speed_label = ttk.Label(speed_frame, text="10")
         self.speed_label.pack(side=tk.LEFT)
 
+        # Trackpad: laptop mouse movement over this area moves the iPad/phone pointer
+        pad_hint = ("Trackpad: move here to move the pointer · left button = click/drag · "
+                    "right = right-click · middle = middle-click · wheel = scroll")
+        ttk.Label(mouse_frame, text=pad_hint, foreground="gray").pack(anchor=tk.W)
+        self.pad = tk.Canvas(mouse_frame, height=220, bg="#1e2035", highlightthickness=1,
+                             highlightbackground="#445", cursor="crosshair")
+        self.pad.pack(fill=tk.BOTH, expand=True, pady=5)
+        self.pad_text = self.pad.create_text(10, 10, anchor=tk.NW, fill="#778",
+                                             text="move the mouse here")
+        self.pad_last = None          # last (x, y) inside the pad, None after leaving
+        self.pad_pending = [0.0, 0.0]  # movement not sent yet (fractions carried over)
+        self.pad.bind("<Enter>", self.pad_enter)
+        self.pad.bind("<Leave>", self.pad_leave)
+        self.pad.bind("<Motion>", self.pad_motion)
+        self.pad.bind("<ButtonPress-1>", lambda e: self.pad_press(e, 1))
+        self.pad.bind("<ButtonRelease-1>", self.pad_release)
+        self.pad.bind("<ButtonPress-3>", lambda e: self.pad_click(2))
+        self.pad.bind("<ButtonPress-2>", lambda e: self.pad_click(4))
+        self.pad.bind("<Button-4>", lambda e: self.pad_scroll(1))     # X11 wheel up
+        self.pad.bind("<Button-5>", lambda e: self.pad_scroll(-1))    # X11 wheel down
+        self.pad.bind("<MouseWheel>", lambda e: self.pad_scroll(1 if e.delta > 0 else -1))  # Windows/macOS
+        self.root.after(PAD_FLUSH_MS, self.pad_flush)
+
         # Direction buttons
         dir_frame = ttk.Frame(mouse_frame)
         dir_frame.pack(pady=5)
@@ -102,15 +154,42 @@ class HIDController:
         self.root.bind("<Right>", lambda e: self.move_mouse(1, 0))
 
     def refresh_ports(self):
-        ports = [p.device for p in serial.tools.list_ports.comports()]
-        self.port_combo["values"] = ports
-        if ports:
-            # Prefer ACM devices
-            acm_ports = [p for p in ports if "ACM" in p or "USB" in p]
-            if acm_ports:
-                self.port_combo.set(acm_ports[0])
+        """List serial ports with descriptions and preselect the HID board.
+
+        Only Espressif ports (USB VID 0x303A) are probed with the "i" command, so other serial
+        devices never receive anything. Preference: a port that answers "ID ...", then the first
+        Espressif port, then the first port.
+        """
+        self.port_map = {}
+        labels = []
+        answered = espressif = None
+        open_device = self.serial_port.port if self.serial_port and self.serial_port.is_open else None
+        for p in sorted(serial.tools.list_ports.comports(), key=lambda p: p.device):
+            if p.vid is None and p.device.startswith("/dev/ttyS"):
+                continue   # built-in legacy UARTs, almost always nothing attached
+            is_espressif = p.vid == ESPRESSIF_VID
+            ident = None
+            if is_espressif and p.device != open_device:
+                ident = probe_port(p.device)
+            if ident:
+                desc = f"HID: {ident}"
+            elif p.device == open_device:
+                desc = "connected"
+            elif is_espressif:
+                desc = "Espressif ESP32 (no HID reply)"
             else:
-                self.port_combo.set(ports[0])
+                desc = p.description if p.description and p.description != "n/a" else "serial port"
+            label = f"{p.device} - {desc}"
+            self.port_map[label] = p.device
+            labels.append(label)
+            if ident and answered is None:
+                answered = label
+            if (is_espressif or p.device == open_device) and espressif is None:
+                espressif = label
+
+        self.port_combo["values"] = labels
+        pick = answered or espressif or (labels[0] if labels else "")
+        self.port_combo.set(pick)
 
     def toggle_connection(self):
         if self.serial_port and self.serial_port.is_open:
@@ -119,7 +198,8 @@ class HIDController:
             self.connect()
 
     def connect(self):
-        port = self.port_combo.get()
+        label = self.port_combo.get()
+        port = self.port_map.get(label, label)
         if not port:
             messagebox.showerror("Error", "No port selected")
             return
@@ -149,7 +229,8 @@ class HIDController:
 
     def update_speed(self, val):
         self.mouse_speed = int(float(val))
-        self.speed_label.config(text=str(self.mouse_speed))
+        if hasattr(self, "speed_label"):   # the scale fires once before the label exists
+            self.speed_label.config(text=str(self.mouse_speed))
 
     def move_mouse(self, dx, dy):
         x = dx * self.mouse_speed
@@ -158,6 +239,58 @@ class HIDController:
 
     def mouse_click(self, button):
         self.send_command(f"b {button}")
+
+    # ── Trackpad ──────────────────────────────────────────────────────────────
+    # Motion events are accumulated and sent every PAD_FLUSH_MS as one "m dx dy" so a fast
+    # mouse doesn't flood the BLE link (each report waits for a connection interval).
+
+    def pad_enter(self, event):
+        self.pad_last = (event.x, event.y)
+
+    def pad_leave(self, event):
+        self.pad_last = None   # re-entering doesn't jump, like lifting a finger off a trackpad
+
+    def pad_motion(self, event):
+        if self.pad_last is not None:
+            gain = self.mouse_speed / 10.0
+            self.pad_pending[0] += (event.x - self.pad_last[0]) * gain
+            self.pad_pending[1] += (event.y - self.pad_last[1]) * gain
+        self.pad_last = (event.x, event.y)
+
+    def pad_flush(self):
+        dx, dy = int(self.pad_pending[0]), int(self.pad_pending[1])
+        if dx or dy:
+            self.pad_pending[0] -= dx
+            self.pad_pending[1] -= dy
+            while dx or dy:   # HID reports carry -127..127 per axis
+                sx, sy = max(-127, min(127, dx)), max(-127, min(127, dy))
+                self.send_command(f"m {sx} {sy}")
+                dx, dy = dx - sx, dy - sy
+        self.root.after(PAD_FLUSH_MS, self.pad_flush)
+
+    def _pad_flush_now(self):
+        """Sends pending movement immediately (before a press/click lands)."""
+        dx, dy = int(self.pad_pending[0]), int(self.pad_pending[1])
+        if dx or dy:
+            self.send_command(f"m {max(-127, min(127, dx))} {max(-127, min(127, dy))}")
+        self.pad_pending = [0.0, 0.0]
+
+    def pad_press(self, event, button):
+        self._pad_flush_now()   # land where the mouse is before pressing
+        self.send_command(f"p {button}")
+        self.pad.configure(bg="#2a2d4a")
+
+    def pad_release(self, event):
+        self._pad_flush_now()
+        self.send_command("r")
+        self.pad.configure(bg="#1e2035")
+
+    def pad_click(self, button):
+        self._pad_flush_now()
+        self.send_command(f"b {button}")
+
+    def pad_scroll(self, direction):
+        self.send_command(f"m 0 0 {direction}")
 
     def on_key_press(self, event):
         # Track modifier state
