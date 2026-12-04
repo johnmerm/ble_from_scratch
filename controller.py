@@ -6,6 +6,10 @@ Drives the BLE HID board (T-QT Pro / C3 SuperMini firmware) over USB serial: one
 like the iPad's screen, is both the trackpad and the keyboard. Move the laptop mouse over it to
 move the iPad pointer, click / drag / scroll on it, and type while the mouse is over it.
 
+Keys: with "Physical keys" (Linux) the pad sends the key you pressed, not its character, so
+the iPad's own layout decides the letter: set the iPad to Greek (Ctrl+Space or "iPad language"
+cycles its hardware-keyboard languages) and type Greek whatever the laptop's layout is.
+
 Absolute mode: a spot on the pad is a spot on the iPad screen. iPadOS only takes relative
 mouse moves (and accelerates them), so the controller keeps an estimate of where the pointer is
 and makes precise moves using the calibration from ipad_pointer.py ("Calibrate" with the iPad
@@ -23,6 +27,26 @@ import serial
 
 import ipad_pointer as ip
 from hidserial import list_ports
+
+# Physical keys: Linux evdev key code (X11 keycode - 8) -> USB HID usage (keyboard page 0x07).
+# The iPad turns usages into characters with *its* layout, so Greek etc. work when the iPad is
+# set to them, whatever the laptop's layout is.
+EVDEV_TO_HID = {
+    1: 0x29, 2: 0x1E, 3: 0x1F, 4: 0x20, 5: 0x21, 6: 0x22, 7: 0x23, 8: 0x24, 9: 0x25, 10: 0x26,
+    11: 0x27, 12: 0x2D, 13: 0x2E, 14: 0x2A, 15: 0x2B, 16: 0x14, 17: 0x1A, 18: 0x08, 19: 0x15,
+    20: 0x17, 21: 0x1C, 22: 0x18, 23: 0x0C, 24: 0x12, 25: 0x13, 26: 0x2F, 27: 0x30, 28: 0x28,
+    30: 0x04, 31: 0x16, 32: 0x07, 33: 0x09, 34: 0x0A, 35: 0x0B, 36: 0x0D, 37: 0x0E, 38: 0x0F,
+    39: 0x33, 40: 0x34, 41: 0x35, 43: 0x31, 44: 0x1D, 45: 0x1B, 46: 0x06, 47: 0x19, 48: 0x05,
+    49: 0x11, 50: 0x10, 51: 0x36, 52: 0x37, 53: 0x38, 55: 0x55, 57: 0x2C, 58: 0x39,
+    59: 0x3A, 60: 0x3B, 61: 0x3C, 62: 0x3D, 63: 0x3E, 64: 0x3F, 65: 0x40, 66: 0x41, 67: 0x42,
+    68: 0x43, 69: 0x53, 70: 0x47, 71: 0x5F, 72: 0x60, 73: 0x61, 74: 0x56, 75: 0x5C, 76: 0x5D,
+    77: 0x5E, 78: 0x57, 79: 0x59, 80: 0x5A, 81: 0x5B, 82: 0x62, 83: 0x63, 86: 0x64, 87: 0x44,
+    88: 0x45, 96: 0x58, 98: 0x54, 99: 0x46, 102: 0x4A, 103: 0x52, 104: 0x4B, 105: 0x50,
+    106: 0x4F, 107: 0x4D, 108: 0x51, 109: 0x4E, 110: 0x49, 111: 0x4C, 119: 0x48, 127: 0x65,
+}
+# Modifier keys -> bit in the HID report's modifier byte (Alt = Option, Super = Command).
+EVDEV_MOD_BITS = {29: 0x01, 42: 0x02, 56: 0x04, 125: 0x08, 97: 0x10, 54: 0x20, 100: 0x40, 126: 0x80}
+HID_SPACE, MOD_LCTRL = 0x2C, 0x01
 
 TICK_S = 0.005           # worker loop period
 PAD_FLUSH_S = ip.CADENCE_S
@@ -170,6 +194,9 @@ class HIDController:
         self.base_model = ip.PointerModel(cal)
         self.rotated = False
         self.modifiers = {"Control": False, "Shift": False, "Alt": False, "Super": False}
+        self.mod_bits = 0              # physical-key mode: modifiers held, as HID bits
+        # Physical keys need X11 key codes (Linux); elsewhere characters are sent.
+        self.physical = tk.BooleanVar(value=root.tk.call("tk", "windowingsystem") == "x11")
 
         self.create_widgets()
         self.refresh_ports()
@@ -208,6 +235,9 @@ class HIDController:
         self.speed_label = ttk.Label(bar, text="1.0x", width=5)
         self.speed_label.pack(side=tk.LEFT)
         ttk.Button(bar, text="Calibrate (iPad on USB)", command=self.calibrate).pack(side=tk.RIGHT)
+        ttk.Button(bar, text="iPad language", command=self.switch_language).pack(side=tk.RIGHT, padx=5)
+        ttk.Checkbutton(bar, text="Physical keys", variable=self.physical,
+                        command=self.reset_modifiers).pack(side=tk.RIGHT, padx=5)
         ttk.Button(bar, text="Rotate", command=self.rotate).pack(side=tk.RIGHT, padx=5)
         ttk.Button(bar, text="Home", command=self.home).pack(side=tk.RIGHT)
 
@@ -236,6 +266,7 @@ class HIDController:
         p.bind("<MouseWheel>", lambda e: self.pad_scroll(1 if e.delta > 0 else -1))
         p.bind("<KeyPress>", self.on_key_press)
         p.bind("<KeyRelease>", self.on_key_release)
+        p.bind("<FocusOut>", lambda e: self.reset_modifiers())
         self.pad_last = None
 
     def show_info(self):
@@ -244,7 +275,7 @@ class HIDController:
         src = (f"calibrated {cal.get('date', '')} on {cal.get('product', '?')}" if m.calibrated
                else "not calibrated: using iPad Air 11\" defaults")
         self.info.config(text=f"iPad screen {m.width:.0f} x {m.height:.0f} pt ({src})  ·  "
-                              "mouse over the pad: move / click / drag / scroll, and type")
+                              "mouse over the pad: move / click / drag / scroll, and type (iPad language: Ctrl+Space)")
 
     def layout_pad(self):
         aw, ah = self.pad_area.winfo_width(), self.pad_area.winfo_height()
@@ -456,7 +487,27 @@ class HIDController:
 
     # ── Pad: keyboard ─────────────────────────────────────────────────────────
 
+    def reset_modifiers(self):
+        self.mod_bits = 0
+        for k in self.modifiers:
+            self.modifiers[k] = False
+
+    def switch_language(self):
+        """Ctrl+Space: the iPad's shortcut for the next hardware-keyboard language."""
+        self.send(f"k {HID_SPACE} {MOD_LCTRL}")
+        self.pad.focus_set()
+
     def on_key_press(self, event):
+        if self.physical.get():
+            code = event.keycode - 8
+            if code in EVDEV_MOD_BITS:
+                self.mod_bits |= EVDEV_MOD_BITS[code]
+                return "break"
+            usage = EVDEV_TO_HID.get(code)
+            if usage is not None:
+                self.send(f"k {usage} {self.mod_bits}", sync=True)
+                return "break"
+            # an unknown key: fall through to character mode
         if event.keysym in ("Control_L", "Control_R"):
             self.modifiers["Control"] = True
         elif event.keysym in ("Shift_L", "Shift_R"):
@@ -472,6 +523,9 @@ class HIDController:
         return "break"
 
     def on_key_release(self, event):
+        code = event.keycode - 8
+        if code in EVDEV_MOD_BITS:
+            self.mod_bits &= ~EVDEV_MOD_BITS[code]
         if event.keysym in ("Control_L", "Control_R"):
             self.modifiers["Control"] = False
         elif event.keysym in ("Shift_L", "Shift_R"):
