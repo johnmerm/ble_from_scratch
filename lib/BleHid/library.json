@@ -1,0 +1,7 @@
+{
+  "name": "BleHid",
+  "version": "1.0.0",
+  "description": "NimBLE HID keyboard + mouse, a line-based command protocol and a status LED helper",
+  "frameworks": "arduino",
+  "platforms": "espressif32"
+}
